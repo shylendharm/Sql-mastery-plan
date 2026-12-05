@@ -1,0 +1,576 @@
+/*
+================================================================================
+  7-DAY SQL MASTERY STUDY NOTES & REFERENCE GUIDE
+  Companion Database Script: setup_practice_db_mysql.sql (sql_mastery_practice)
+  Primary Dialect: MySQL 8.0+ (with SQL Server / T-SQL comparisons)
+================================================================================
+*/
+
+USE sql_mastery_practice;
+
+
+/*
+================================================================================
+  DAY 1: ADVANCED WINDOW FUNCTIONS (LAG, STREAKS, RUNNING TOTALS & FRAMING)
+================================================================================
+*/
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 1.1: LAG() - Looking Backward Without Self-Joins
+-- -----------------------------------------------------------------------------
+-- Concept:
+--   LAG(expr, offset, default) accesses data from a previous row in the same
+--   result set. Essential for period-over-period comparisons and price deltas.
+--
+-- Syntax:
+--   LAG(column, [offset = 1], [default = NULL])
+--       OVER (PARTITION BY group_col ORDER BY sort_col)
+
+-- Problem 1.1 Solution (StockPrices):
+SELECT
+    ticker,
+    trade_date,
+    close_price,
+    LAG(close_price, 1, 0.00) OVER (PARTITION BY ticker ORDER BY trade_date ASC) AS prev_close_price,
+    close_price - LAG(close_price, 1, close_price) OVER (PARTITION BY ticker ORDER BY trade_date ASC) AS price_change
+FROM StockPrices;
+
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 1.2: Multi-Step LAG() & Consecutive Streaks (LeetCode Favorite)
+-- -----------------------------------------------------------------------------
+-- Concept:
+--   SQL processes one row at a time. To compare 3 consecutive rows, bring
+--   1 row back (LAG 1) and 2 rows back (LAG 2) onto the same line via a CTE,
+--   then compare them in the outer WHERE clause.
+--
+-- Trap to Remember:
+--   In MySQL, WHERE DATEDIFF(d1, d2) without "= 1" evaluates ANY non-zero
+--   number (like 3 or 4) as TRUE! Always write "= 1" explicitly.
+
+-- Problem 1.2 Solution (UserLogins - 3+ consecutive days):
+WITH cte AS (
+    SELECT
+        user_id,
+        login_date,
+        LAG(login_date, 1) OVER (PARTITION BY user_id ORDER BY login_date ASC) AS prev_1,
+        LAG(login_date, 2) OVER (PARTITION BY user_id ORDER BY login_date ASC) AS prev_2
+    FROM UserLogins
+)
+SELECT DISTINCT user_id
+FROM cte
+WHERE DATEDIFF(login_date, prev_1) = 1
+  AND DATEDIFF(prev_1, prev_2) = 1;
+
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 1.3: Running Totals, Moving Averages & Window Framing
+-- -----------------------------------------------------------------------------
+-- Concept:
+--   Aggregate functions (SUM, AVG) + OVER (ORDER BY ...) compute cumulative
+--   metrics from the start of the partition up to the current row.
+--   Use ROWS BETWEEN <start> AND <end> to define custom rolling windows.
+--
+-- Common Frames:
+--   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW  (Default running total)
+--   ROWS BETWEEN 6 PRECEDING AND CURRENT ROW          (7-day rolling window)
+
+-- Problem 1.3 Solution (DailyRevenue):
+SELECT
+    sale_date,
+    revenue,
+    SUM(revenue) OVER (ORDER BY sale_date) AS running_total,
+    ROUND(
+        AVG(revenue) OVER (ORDER BY sale_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW),
+        2
+    ) AS moving_avg_7d
+FROM DailyRevenue;
+
+
+/*
+================================================================================
+  DAY 2: CORRELATED SUBQUERIES, SET OPERATIONS & LATERAL JOINS
+================================================================================
+*/
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 2.1: Correlated Subqueries & NOT EXISTS (vs. The NOT IN NULL Trap)
+-- -----------------------------------------------------------------------------
+-- Concept:
+--   A correlated subquery references columns from the outer query and evaluates
+--   row-by-row. EXISTS / NOT EXISTS short-circuits as soon as 1 match is found.
+--
+-- Why "SELECT 1"?
+--   EXISTS only checks True/False ("does at least 1 row exist?"). The column
+--   list is ignored; "SELECT 1" is the universal convention signaling intent.
+--
+-- Deadly Interview Trap (NOT IN with NULL):
+--   If a subquery returns ANY NULL value (e.g., (1, 2, NULL)), then
+--   "WHERE id NOT IN (1, 2, NULL)" evaluates to UNKNOWN and returns 0 ROWS!
+--   NOT EXISTS is completely immune to NULLs.
+
+-- Problem 2.1 Solution (Customers with no Orders):
+SELECT c.customer_id, c.name, c.city
+FROM Customers c
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM Orders o
+    WHERE o.customer_id = c.customer_id
+);
+
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 2.2: Set Operations - EXCEPT & INTERSECT
+-- -----------------------------------------------------------------------------
+-- Concept:
+--   UNION / UNION ALL : Combines rows from both queries (A U B)
+--   INTERSECT         : Only rows present in BOTH queries (A n B)
+--   EXCEPT            : Rows in Query 1 MINUS rows in Query 2 (A - B)
+--
+-- Rules: Same number of columns, compatible data types, column names come from Query 1.
+
+-- Problem 2.2 Solution (Customers who bought in 2023 but NOT in 2024):
+SELECT customer_id FROM AnnualSales WHERE purchase_year = 2023
+EXCEPT
+SELECT customer_id FROM AnnualSales WHERE purchase_year = 2024;
+
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 2.3: Lateral Joins - JOIN LATERAL (SQL Server: CROSS APPLY)
+-- -----------------------------------------------------------------------------
+-- Concept:
+--   Acts like a "for-each loop" per outer row. Grants the inner subquery
+--   permission to reference columns from the outer table (impossible in normal joins).
+--   Ideal for "Top N per category" without window functions.
+--
+-- Dialect Note:
+--   MySQL / PostgreSQL : JOIN LATERAL (...) alias ON TRUE
+--   SQL Server (T-SQL) : CROSS APPLY (...) alias
+
+-- Problem 2.3 Solution (Top 2 highest-paid employees per department):
+SELECT d.dept_name, top_salary.name, top_salary.salary
+FROM Departments d
+JOIN LATERAL (
+    SELECT name, salary
+    FROM Employees e
+    WHERE e.dept_id = d.dept_id
+    ORDER BY salary DESC
+    LIMIT 2
+) AS top_salary ON TRUE
+ORDER BY d.dept_name ASC, top_salary.salary DESC;
+
+
+/*
+================================================================================
+  DAY 3: DATE ARITHMETIC, STRING AGGREGATION & CONDITIONAL AGGREGATION
+================================================================================
+*/
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 3.1: Date Math + Conditional Aggregation + Avoiding Integer Division
+-- -----------------------------------------------------------------------------
+-- Concept:
+--   To calculate percentages/rates in one pass, assign 1.00 when a condition is
+--   met and 0.00 otherwise, then take AVG(...) * 100.
+--   Using 1.00 (not 1) prevents integer division truncation (e.g., 3 / 5 = 0).
+--
+-- Dialect Note (DATEDIFF):
+--   MySQL      : DATEDIFF(end_date, start_date)         -> returns days
+--   SQL Server : DATEDIFF(day, start_date, end_date)    -> 3 arguments
+
+-- Problem 3.1 Solution (% of users active > 30 days after signup):
+SELECT
+    ROUND(
+        AVG(CASE WHEN DATEDIFF(a.last_active_date, u.signup_date) > 30 THEN 1.00 ELSE 0.00 END) * 100,
+        2
+    ) AS over_30_days_pct
+FROM Users u
+INNER JOIN UserActivity a
+    ON u.user_id = a.user_id;
+
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 3.2: String Aggregation (GROUP_CONCAT / STRING_AGG)
+-- -----------------------------------------------------------------------------
+-- Concept:
+--   Collapses multiple text rows in a group into a single delimited string.
+--   NOTE: Inside GROUP_CONCAT(DISTINCT product_name ...), always ORDER BY
+--   product_name (the distinct expression), NOT another column like order_id.
+--
+-- Dialect Note:
+--   MySQL      : GROUP_CONCAT(DISTINCT col ORDER BY col ASC SEPARATOR ',')
+--   SQL Server : STRING_AGG(col, ',') WITHIN GROUP (ORDER BY col ASC)
+
+-- Problem 3.2 Solution (DailyOrders):
+SELECT
+    order_date,
+    COUNT(DISTINCT product_name) AS num_sold,
+    GROUP_CONCAT(DISTINCT product_name ORDER BY product_name ASC SEPARATOR ',') AS products
+FROM DailyOrders
+GROUP BY order_date
+ORDER BY order_date ASC;
+
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 3.3: Calendar Month-End Grouping (LAST_DAY / EOMONTH)
+-- -----------------------------------------------------------------------------
+-- Concept:
+--   Maps any date to the exact final calendar day of its month, handling 28/29/30/31
+--   and leap years (e.g., 2024-02-29) automatically.
+--
+-- Dialect Note:
+--   MySQL      : LAST_DAY(date_col)
+--   SQL Server : EOMONTH(date_col)
+
+-- Problem 3.3 Solution (Transactions):
+SELECT
+    LAST_DAY(txn_date) AS month_end_date,
+    COUNT(*) AS total_txns,
+    SUM(amount) AS total_volume
+FROM Transactions
+GROUP BY LAST_DAY(txn_date)
+ORDER BY month_end_date ASC;
+
+
+/*
+================================================================================
+  DAY 4: PIVOTING, ROLLUP SUBTOTALS & UPSERTS
+================================================================================
+*/
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 4.1: Pivoting Rows into Columns (Cross-Tab Reports)
+-- -----------------------------------------------------------------------------
+-- Concept:
+--   Converts tall normalized rows into wide Excel-style column matrices using
+--   GROUP BY + SUM(CASE WHEN ... THEN val ELSE 0 END). Works in ALL SQL dialects
+--   (MySQL, PostgreSQL, SQL Server, Oracle, LeetCode).
+--
+-- SQL Server Alternative:
+--   SELECT * FROM QuarterlySales
+--   PIVOT (SUM(revenue) FOR quarter_name IN ([Q1],[Q2],[Q3],[Q4])) pvt;
+
+-- Problem 4.1 Solution (QuarterlySales):
+SELECT
+    department,
+    SUM(CASE WHEN quarter_name = 'Q1' THEN revenue ELSE 0.00 END) AS Q1,
+    SUM(CASE WHEN quarter_name = 'Q2' THEN revenue ELSE 0.00 END) AS Q2,
+    SUM(CASE WHEN quarter_name = 'Q3' THEN revenue ELSE 0.00 END) AS Q3,
+    SUM(CASE WHEN quarter_name = 'Q4' THEN revenue ELSE 0.00 END) AS Q4
+FROM QuarterlySales
+GROUP BY department
+ORDER BY department ASC;
+
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 4.2: Automated Subtotals & Grand Totals (WITH ROLLUP)
+-- -----------------------------------------------------------------------------
+-- Concept:
+--   Computes detail rows, hierarchical subtotals (country = NULL), and a grand
+--   total (region = NULL, country = NULL) in a single pass.
+--
+-- Tip: GROUPING(col) returns 1 for a rollup super-aggregate NULL, 0 for real data.
+-- Dialect Note:
+--   MySQL      : GROUP BY col1, col2 WITH ROLLUP
+--   SQL Server : GROUP BY ROLLUP(col1, col2)
+
+-- Problem 4.2 Solution (RegionalSales):
+SELECT
+    region,
+    country,
+    SUM(sales) AS total_sales
+FROM RegionalSales
+GROUP BY region, country WITH ROLLUP;
+
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 4.3: Upserts - Update If Exists, Insert If New
+-- -----------------------------------------------------------------------------
+-- Concept:
+--   Synchronizes incoming batch data (Source) into a master table (Target)
+--   atomically: updates matching Primary Keys, inserts new Primary Keys.
+--
+-- Dialect Note:
+--   MySQL      : INSERT INTO Target ... SELECT ... FROM Source ON DUPLICATE KEY UPDATE ...
+--   SQL Server : MERGE Target t USING Source s ON t.id = s.id
+--                WHEN MATCHED THEN UPDATE ... WHEN NOT MATCHED THEN INSERT ...
+--                (Supports OUTPUT $action, inserted.*, deleted.*; for audit logs)
+
+-- Problem 4.3 Solution (Sync DailyStockShipment into Inventory):
+INSERT INTO Inventory (item_id, item_name, stock_qty)
+SELECT d.item_id, d.item_name, d.added_qty
+FROM DailyStockShipment d
+ON DUPLICATE KEY UPDATE
+    stock_qty = Inventory.stock_qty + d.added_qty;
+
+
+/*
+================================================================================
+  DAY 5: INDEXING & QUERY PERFORMANCE TUNING (THEORY REFERENCE)
+================================================================================
+
+1. WHY INDEXES EXIST (B-Tree Architecture)
+   - Without an index: Full Table Scan -> O(N), reads every data page on disk.
+   - With a B-Tree index: Index Seek -> O(log N), reaches target row in 3-4 hops.
+
+2. CLUSTERED vs. NON-CLUSTERED INDEXES
+   - Clustered Index:
+       * Determines the ACTUAL PHYSICAL SORT ORDER of table rows on disk.
+       * MAXIMUM 1 per table (leaf nodes ARE the data pages).
+       * In MySQL InnoDB, your PRIMARY KEY is automatically the Clustered Index.
+   - Non-Clustered Index:
+       * Separate sorted lookup structure containing key column(s) + a pointer
+         (Primary Key / Row ID) back to the main table.
+       * Can have MANY per table.
+
+3. THE 4 EXECUTION PLAN ACCESS PATTERNS
+   - Table Scan / Clustered Index Scan : Reads all rows O(N) - slow on big tables.
+   - Index Seek                        : Jumps directly via B-Tree O(log N) - fast!
+   - Key Lookup (Bookmark Lookup)      : Non-clustered index finds ID, then makes
+                                         extra trips back to Clustered Index to fetch
+                                         unindexed SELECT columns.
+   - Covering Index                    : Index contains ALL columns needed by the
+                                         query (composite index in MySQL or
+                                         INCLUDE(cols) in SQL Server) -> 0 Key Lookups!
+
+4. SARGability (Search ARGument Able) - "Keep the Indexed Column Naked!"
+   Wrapping an indexed column in a function forces a Full Table Scan:
+   - BAD  : WHERE YEAR(order_date) = 2024
+   - GOOD : WHERE order_date >= '2024-01-01' AND order_date < '2025-01-01'
+
+   - BAD  : WHERE DATEDIFF(CURDATE(), signup_date) <= 7
+   - GOOD : WHERE signup_date >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)
+
+   - BAD  : WHERE name LIKE '%smith'   (leading wildcard blocks B-Tree seek)
+   - GOOD : WHERE name LIKE 'smith%'
+
+   - BAD  : WHERE salary * 1.1 > 80000
+   - GOOD : WHERE salary > 80000 / 1.1
+
+5. THE INDEX TRADE-OFF
+   - Pros: Dramatically faster SELECTs, WHEREs, JOINs, ORDER BYs.
+   - Cons: Slower INSERT / UPDATE / DELETE (every index B-Tree must also be
+     updated) + extra disk and RAM usage. Don't over-index write-heavy tables.
+*/
+
+
+/*
+================================================================================
+  DAY 6: TRANSACTIONS, CONCURRENCY & ACID (THEORY REFERENCE)
+================================================================================
+
+1. WHAT IS A TRANSACTION?
+   Groups multiple SQL operations into one indivisible unit of work.
+   - COMMIT   : Permanently saves all changes.
+   - ROLLBACK : Undoes all changes back to before START TRANSACTION.
+
+2. ACID PROPERTIES
+   - A (Atomicity)   : "All or nothing." Error at any step -> full ROLLBACK.
+   - C (Consistency) : Moves DB only from one valid state to another (constraints
+                       like CHECK, PK, FK, NOT NULL are never violated).
+   - I (Isolation)   : Concurrent transactions don't corrupt or see each other's
+                       half-finished writes.
+   - D (Durability)  : Once COMMIT succeeds, changes survive crashes/power loss
+                       (persisted to Write-Ahead Log on disk).
+
+3. THE 3 CONCURRENCY ANOMALIES
+   - Dirty Read          : Reading uncommitted data that later gets rolled back.
+   - Non-Repeatable Read : Re-reading the SAME row in one transaction gives a
+                           different value because someone else UPDATED + committed.
+   - Phantom Read        : Re-running a range/COUNT query in one transaction gets
+                           different rows because someone else INSERTED + committed.
+
+4. ISOLATION LEVELS MATRIX
+   +--------------------+------------+--------------------+--------------+
+   | Level              | Dirty Read | Non-Repeatable Read| Phantom Read |
+   +--------------------+------------+--------------------+--------------+
+   | Read Uncommitted   | Possible   | Possible           | Possible     | (Fastest / NOLOCK)
+   | Read Committed     | Prevented  | Possible           | Possible     | (SQL Server / PG Default)
+   | Repeatable Read    | Prevented  | Prevented          | Possible*    | (MySQL InnoDB Default*)
+   | Snapshot           | Prevented  | Prevented          | Prevented    | (Row versioning)
+   | Serializable       | Prevented  | Prevented          | Prevented    | (Slowest / range locks)
+   +--------------------+------------+--------------------+--------------+
+   (*MySQL InnoDB's Repeatable Read also prevents most phantom reads via gap locks.)
+
+5. DEADLOCKS
+   - Tx1 holds Lock A and waits for Lock B; Tx2 holds Lock B and waits for Lock A.
+   - Deadlock Monitor detects the cycle, kills & ROLLBACKs the "Deadlock Victim",
+     letting the other transaction proceed.
+   - Prevention: Always lock/update tables & IDs in a consistent sorted order.
+*/
+
+
+/*
+================================================================================
+  DAY 7: FUNCTIONS, STORED PROCEDURES, TRANSACTIONS IN CODE & ARCHITECTURE
+================================================================================
+*/
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 7.1: User-Defined Functions (CREATE FUNCTION)
+-- -----------------------------------------------------------------------------
+-- Rules:
+--   - Functions can be called inside SELECT / WHERE; they CANNOT modify tables.
+--   - Use DELIMITER // ... END // DELIMITER ; (with a space before ;).
+--   - Include DETERMINISTIC in MySQL 8.0 when same inputs always yield same output.
+--   - SQL Server also supports Inline Table-Valued Functions (RETURNS TABLE),
+--     which outperform Scalar UDFs on large datasets.
+
+-- Problem 7.1 Solution (Bonus calculator on Employees):
+DROP FUNCTION IF EXISTS fn_CalcBonus;
+
+DELIMITER //
+
+CREATE FUNCTION fn_CalcBonus(p_salary DECIMAL(10, 2))
+RETURNS DECIMAL(10, 2)
+DETERMINISTIC
+BEGIN
+    DECLARE v_bonus DECIMAL(10, 2);
+
+    IF p_salary >= 100000.00 THEN
+        SET v_bonus = p_salary * 0.15;
+    ELSE
+        SET v_bonus = p_salary * 0.10;
+    END IF;
+
+    RETURN v_bonus;
+END //
+
+DELIMITER ;
+
+-- Usage:
+SELECT emp_id, name, salary, fn_CalcBonus(salary) AS bonus
+FROM Employees;
+
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 7.2: Stored Procedures with IN & OUT Parameters
+-- -----------------------------------------------------------------------------
+-- Concept:
+--   IN passes values in; OUT returns values/status codes to @session_variables.
+--   SQL Server uses @var OUTPUT and RETURN <int>; MySQL procedures use OUT.
+
+-- Problem 7.2 Solution (Withdrawal Eligibility Checker):
+DROP PROCEDURE IF EXISTS usp_CheckWithdrawalEligibility;
+
+DELIMITER //
+
+CREATE PROCEDURE usp_CheckWithdrawalEligibility(
+    IN  p_account_id INT,
+    IN  p_withdrawal_amount DECIMAL(12, 2),
+    OUT p_remaining_balance DECIMAL(12, 2),
+    OUT p_status_code INT
+)
+BEGIN
+    DECLARE v_balance DECIMAL(12, 2);
+
+    SELECT balance INTO v_balance
+    FROM BankAccounts
+    WHERE account_id = p_account_id;
+
+    IF v_balance >= p_withdrawal_amount THEN
+        SET p_remaining_balance = v_balance - p_withdrawal_amount;
+        SET p_status_code = 0;    -- Approved
+    ELSE
+        SET p_remaining_balance = v_balance;
+        SET p_status_code = -1;   -- Insufficient funds
+    END IF;
+END //
+
+DELIMITER ;
+
+-- Usage:
+CALL usp_CheckWithdrawalEligibility(1001, 1500.00, @rem, @status);
+SELECT @rem AS remaining_balance, @status AS status_code;
+
+
+-- -----------------------------------------------------------------------------
+-- TOPIC 7.3: Atomic Transactions & Error Handling in Stored Procedures
+-- -----------------------------------------------------------------------------
+-- Rules:
+--   - DECLARE EXIT HANDLER FOR SQLEXCEPTION MUST appear before executable SQL.
+--   - Do NOT put a semicolon right after SQLEXCEPTION; attach BEGIN ... END;
+--   - RESIGNAL re-throws the error after ROLLBACK (SQL Server uses TRY/CATCH + THROW).
+
+-- Problem 7.3 Solution (Atomic Fund Transfer on BankAccounts):
+DROP PROCEDURE IF EXISTS usp_TransferFunds;
+
+DELIMITER //
+
+CREATE PROCEDURE usp_TransferFunds(
+    IN p_from_acc INT,
+    IN p_to_acc   INT,
+    IN p_amount   DECIMAL(12, 2)
+)
+BEGIN
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    START TRANSACTION;
+        UPDATE BankAccounts
+        SET balance = balance + p_amount
+        WHERE account_id = p_to_acc;
+
+        UPDATE BankAccounts
+        SET balance = balance - p_amount
+        WHERE account_id = p_from_acc;
+    COMMIT;
+END //
+
+DELIMITER ;
+
+-- Test Valid Transfer:
+CALL usp_TransferFunds(1001, 1002, 500.00);
+SELECT * FROM BankAccounts;
+
+-- Test Failing Transfer (Charlie 1003 only has 150 -> CHECK constraint fails -> ROLLBACK!):
+-- CALL usp_TransferFunds(1003, 1001, 500.00);
+-- SELECT * FROM BankAccounts;  -- Alice's balance remains untouched!
+
+
+/*
+--------------------------------------------------------------------------------
+  TOPIC 7.4: VIEWS, TRIGGERS & DATABASE SECURITY (THEORY REFERENCE)
+--------------------------------------------------------------------------------
+
+1. VIEWS vs. MATERIALIZED / INDEXED VIEWS
+   - Standard View: Virtual saved SELECT query; stores no data on disk.
+     Great for simplifying complex joins and hiding sensitive columns.
+   - Materialized (PG) / Indexed View (SQL Server WITH SCHEMABINDING):
+     Physically materializes results on disk. Blazingly fast reads, slower writes.
+
+2. TRIGGERS
+   - Code that auto-fires on INSERT, UPDATE, or DELETE (e.g., Audit Logging).
+   - MySQL uses NEW.col / OLD.col; SQL Server uses inserted / deleted tables.
+   - AFTER triggers run post-change; BEFORE (MySQL) / INSTEAD OF (SQL Server)
+     intercept before/instead of the change. Use sparingly to avoid hidden lag.
+
+3. DATABASE SECURITY (DCL - Principle of Least Privilege)
+   - GRANT  : Give permissions   -> GRANT SELECT ON db.Orders TO 'analyst'@'localhost';
+   - REVOKE : Remove permissions -> REVOKE SELECT ON db.Orders FROM 'analyst'@'localhost';
+   - DENY   : (SQL Server) Explicitly block access even if inherited from a role.
+   - Always grant minimum permissions via Roles instead of using root/admin accounts.
+*/
+
+
+/*
+================================================================================
+  QUICK DIALECT CHEAT SHEET: MYSQL vs. SQL SERVER (T-SQL)
+================================================================================
+  Feature            | MySQL (Workbench / LeetCode) | SQL Server (T-SQL)
+  -------------------+------------------------------+----------------------------
+  Limit rows         | LIMIT n (at end)             | TOP n (after SELECT)
+  Null fallback      | IFNULL(a, b) / COALESCE      | ISNULL(a, b) / COALESCE
+  Date diff (days)   | DATEDIFF(end, start)         | DATEDIFF(day, start, end)
+  End of month       | LAST_DAY(date)               | EOMONTH(date)
+  String aggregation | GROUP_CONCAT(col SEPARATOR)  | STRING_AGG(col, sep)
+  Lateral join       | JOIN LATERAL (...) ON TRUE   | CROSS APPLY (...)
+  Rollup syntax      | GROUP BY a, b WITH ROLLUP    | GROUP BY ROLLUP(a, b)
+  Upsert             | ON DUPLICATE KEY UPDATE      | MERGE ... WHEN MATCHED
+  Proc error trap    | DECLARE EXIT HANDLER         | BEGIN TRY ... BEGIN CATCH
+  Re-throw error     | RESIGNAL                     | THROW
+================================================================================
+*/
